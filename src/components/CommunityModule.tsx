@@ -14,12 +14,17 @@ import {
   BookMarked,
   RefreshCw,
   LogIn,
+  ShieldCheck,
+  UserPlus,
+  ArrowLeft,
 } from 'lucide-react';
 import { comfortVerses } from '../data/wisdomCards';
 import type {
   ChatMessage,
+  JoinRequest,
   MemberPresence,
   ReplyPreview,
+  RoomAccessStatus,
   RoomSnapshot,
   TreeholePost,
   UserProfile,
@@ -85,6 +90,17 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
   const [syncMode, setSyncMode] = useState<'sse' | 'poll'>('sse');
   const [connectionError, setConnectionError] = useState(false);
 
+  // Private room access gate & approval queue
+  const [accessStatus, setAccessStatus] = useState<RoomAccessStatus>(
+    roomId === 'lobby' ? 'approved' : 'required'
+  );
+  const [accessChecked, setAccessChecked] = useState<boolean>(roomId === 'lobby');
+  const [roomOnlineCount, setRoomOnlineCount] = useState<number>(0);
+  const [joinRequests, setJoinRequests] = useState<JoinRequest[]>([]);
+  const [joinNote, setJoinNote] = useState('');
+  const [requestingJoin, setRequestingJoin] = useState(false);
+  const [respondingUserId, setRespondingUserId] = useState<string | null>(null);
+
   // Composer state
   const [draftText, setDraftText] = useState('');
   const [replyTarget, setReplyTarget] = useState<ReplyPreview | null>(null);
@@ -106,6 +122,8 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const seenMsgIdsRef = useRef<Set<string>>(new Set());
   const seenNudgeIdsRef = useRef<Set<string>>(new Set());
+  const seenRequestIdsRef = useRef<Set<string>>(new Set());
+  const prevAccessStatusRef = useRef<RoomAccessStatus>(roomId === 'lobby' ? 'approved' : 'required');
   const initialLoadedRef = useRef<boolean>(false);
   const lastTypingSentRef = useRef<number>(0);
   const typingStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -142,7 +160,49 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
     (snap: RoomSnapshot) => {
       setConnectionError(false);
       setServerTime(snap.serverTime || Date.now());
+      const nextStatus: RoomAccessStatus =
+        snap.room === 'lobby' ? 'approved' : snap.accessStatus || 'approved';
+      const prevStatus = prevAccessStatusRef.current;
+      prevAccessStatusRef.current = nextStatus;
+
+      setAccessStatus(nextStatus);
+      setAccessChecked(true);
+      setRoomOnlineCount(typeof snap.onlineCount === 'number' ? snap.onlineCount : 0);
+
+      if (nextStatus !== 'approved') {
+        setMembers([]);
+        setServerMessages([]);
+        setJoinRequests([]);
+        initialLoadedRef.current = true;
+        return;
+      }
+
+      // If requester was just approved from waiting screen, announce presence & play chime
+      if (prevStatus === 'pending' && nextStatus === 'approved') {
+        audioEngine.playNudgeChime();
+        sendHeartbeat(false);
+      }
+
       setMembers(snap.members || []);
+      const incomingReqs = snap.joinRequests || [];
+      setJoinRequests(incomingReqs);
+
+      let hasNewRequest = false;
+      for (const req of incomingReqs) {
+        if (!seenRequestIdsRef.current.has(req.id)) {
+          seenRequestIdsRef.current.add(req.id);
+          if (initialLoadedRef.current && req.userId !== profile.userId) {
+            hasNewRequest = true;
+          }
+        }
+      }
+      if (hasNewRequest) {
+        audioEngine.playMessagePop();
+        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+          navigator.vibrate?.([40, 30, 40]);
+        }
+      }
+
       const incoming = snap.messages || [];
       setServerMessages(incoming);
 
@@ -192,16 +252,23 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
 
       initialLoadedRef.current = true;
     },
-    [profile.userId, roomId, onIncomingNudge]
+    [profile.userId, roomId, onIncomingNudge, sendHeartbeat]
   );
 
   // Connect via SSE with automatic 1-second incremental polling fallback
   useEffect(() => {
     initialLoadedRef.current = false;
     seenMsgIdsRef.current.clear();
+    seenRequestIdsRef.current.clear();
     setServerMessages([]);
     setPendingMessages([]);
     setMembers([]);
+    setJoinRequests([]);
+    setJoinNote('');
+    const initStatus: RoomAccessStatus = roomId === 'lobby' ? 'approved' : 'required';
+    prevAccessStatusRef.current = initStatus;
+    setAccessStatus(initStatus);
+    setAccessChecked(roomId === 'lobby');
 
     let closed = false;
     let eventSource: EventSource | null = null;
@@ -275,6 +342,24 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
       eventSource?.close();
     };
   }, [roomId, profile.userId, applySnapshot, sendHeartbeat]);
+
+  // Notify server when actually leaving a private room so emptied rooms open immediately
+  useEffect(() => {
+    if (roomId === 'lobby') return;
+    const notifyLeave = () => {
+      fetch('/api/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
+        body: JSON.stringify({ action: 'leave', room: roomId, userId: profile.userId }),
+      }).catch(() => undefined);
+    };
+    window.addEventListener('beforeunload', notifyLeave);
+    return () => {
+      window.removeEventListener('beforeunload', notifyLeave);
+      notifyLeave();
+    };
+  }, [roomId, profile.userId]);
 
   // Combined sorted message list (server + optimistic pending)
   const allMessages = useMemo(() => {
@@ -426,6 +511,77 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
     if (code.length < 4) return;
     onChangeRoom(code);
     setPrivateCodeInput('');
+  };
+
+  const handleRequestJoin = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (requestingJoin) return;
+    setRequestingJoin(true);
+    try {
+      const res = await fetch('/api/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'requestJoin',
+          room: roomId,
+          userId: profile.userId,
+          name: profile.name,
+          major: profile.major,
+          avatarColor: profile.avatarColor,
+          message: joinNote.trim().slice(0, 60),
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.snapshot) {
+          applySnapshot(data.snapshot as RoomSnapshot);
+        }
+      }
+    } catch {
+      setConnectionError(true);
+    } finally {
+      setRequestingJoin(false);
+    }
+  };
+
+  const handleCancelJoinAndBack = async () => {
+    if (accessStatus === 'pending') {
+      fetch('/api/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'cancelJoinRequest',
+          room: roomId,
+          userId: profile.userId,
+        }),
+      }).catch(() => undefined);
+    }
+    onChangeRoom('lobby');
+  };
+
+  const handleRespondJoinRequest = async (targetUserId: string, decision: 'approve' | 'reject') => {
+    setRespondingUserId(targetUserId);
+    try {
+      const res = await fetch('/api/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'respondJoinRequest',
+          room: roomId,
+          responderId: profile.userId,
+          targetUserId,
+          decision,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.snapshot) {
+          applySnapshot(data.snapshot as RoomSnapshot);
+        }
+      }
+    } finally {
+      setRespondingUserId(null);
+    }
   };
 
   const handleCopyInvite = async () => {
@@ -641,6 +797,10 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
                   进房
                 </button>
               </form>
+              <p className="mt-2 flex items-center gap-1.5 text-[11px] text-[#1B263B]/55 dark:text-[#F4F1EA]/55">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#D4A373]" />
+                防乱入保护：空房可直接进入，若房内有人需对方同意
+              </p>
 
               <button
                 type="button"
@@ -678,9 +838,17 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
                     <h2 className="truncate text-sm font-semibold text-[#1B263B] dark:text-[#F4F1EA]">
                       {roomId === 'lobby' ? '公共自习大厅' : `私密房间 #${roomId}`}
                     </h2>
+                    {roomId !== 'lobby' && (
+                      <ShieldCheck
+                        aria-label="已开启入房验证保护"
+                        className="h-3.5 w-3.5 shrink-0 text-[#D4A373]"
+                      />
+                    )}
                     <span className="flex shrink-0 items-center gap-1.5 text-xs text-[#606C38] dark:text-[#B4C67E]">
                       <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
-                      <span className="font-mono-tab">{onlineMembers.length}人在线</span>
+                      <span className="font-mono-tab">
+                        {accessStatus === 'approved' ? onlineMembers.length : roomOnlineCount}人在线
+                      </span>
                     </span>
                   </div>
 
@@ -763,8 +931,155 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
                   })}
                 </div>
               )}
+              {/* Incoming Join Requests Bar (visible to approved members inside private room) */}
+              {roomId !== 'lobby' && accessStatus === 'approved' && joinRequests.length > 0 && (
+                <div className="mt-3 space-y-2 rounded-xl border border-[#D4A373]/40 bg-[#D4A373]/10 p-3 dark:bg-[#D4A373]/12">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#8B5E34] dark:text-[#E8C8A0]">
+                    <UserPlus className="h-3.5 w-3.5 text-[#D4A373]" />
+                    <span>入房请求（{joinRequests.length}）</span>
+                  </div>
+                  <div className="space-y-2">
+                    {joinRequests.map((req) => {
+                      const busy = respondingUserId === req.userId;
+                      return (
+                        <div
+                          key={req.id}
+                          className="flex flex-col gap-2 rounded-lg bg-white/85 px-3 py-2 dark:bg-[#0D1B2A]/75 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold text-[#0D1B2A]"
+                              style={{ backgroundColor: req.avatarColor || '#D4A373' }}
+                            >
+                              {req.name.slice(0, 1)}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="truncate text-xs font-medium text-[#1B263B] dark:text-[#F4F1EA]">
+                                {req.name}
+                                {req.major && (
+                                  <span className="ml-1.5 font-normal text-[#1B263B]/55 dark:text-[#F4F1EA]/55">
+                                    · {req.major}
+                                  </span>
+                                )}
+                              </p>
+                              {req.message && (
+                                <p className="truncate text-[11px] text-[#1B263B]/65 dark:text-[#F4F1EA]/65">
+                                  留言：{req.message}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleRespondJoinRequest(req.userId, 'approve')}
+                              className="flex min-h-[32px] items-center gap-1 rounded-lg bg-[#606C38] px-3 text-xs font-medium text-[#F4F1EA] transition hover:bg-[#505b2e] disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <Check className="h-3 w-3" />
+                              同意
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleRespondJoinRequest(req.userId, 'reject')}
+                              className="flex min-h-[32px] items-center gap-1 rounded-lg border border-[#1B263B]/15 px-2.5 text-xs font-medium text-[#1B263B]/75 transition hover:border-[#B55442] hover:text-[#B55442] disabled:opacity-50 dark:border-[#F4F1EA]/15 dark:text-[#F4F1EA]/75 whitespace-nowrap"
+                            >
+                              <X className="h-3 w-3" />
+                              拒绝
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
+            {roomId !== 'lobby' && (!accessChecked || accessStatus !== 'approved') ? (
+              <div className="flex flex-1 flex-col items-center justify-center px-6 py-10 text-center">
+                {!accessChecked ? (
+                  <div className="space-y-3">
+                    <Clock className="mx-auto h-8 w-8 animate-spin text-[#D4A373]" />
+                    <p className="text-sm font-medium text-[#1B263B] dark:text-[#F4F1EA]">
+                      正在检查房间 #{roomId} 状态…
+                    </p>
+                  </div>
+                ) : accessStatus === 'pending' ? (
+                  <div className="w-full max-w-sm space-y-4">
+                    <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#D4A373]/18 text-[#D4A373]">
+                      <Clock className="h-6 w-6 animate-pulse" />
+                    </div>
+                    <div>
+                      <h3 className="font-display text-2xl font-semibold text-[#1B263B] dark:text-[#F4F1EA]">
+                        等待房内成员确认
+                      </h3>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[#1B263B]/65 dark:text-[#F4F1EA]/65">
+                        已向房间 <span className="font-mono-tab font-semibold">#{roomId}</span> 内的{' '}
+                        <span className="font-mono-tab font-semibold">{roomOnlineCount}</span> 位在线同学发送入房请求，对方点击「同意」后将自动进入。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCancelJoinAndBack}
+                      className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-[#1B263B]/15 px-4 text-xs font-medium text-[#1B263B] transition hover:border-[#D4A373] dark:border-[#F4F1EA]/15 dark:text-[#F4F1EA]"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                      取消请求并返回大厅
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handleRequestJoin} className="w-full max-w-sm space-y-4">
+                    <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#D4A373]/18 text-[#D4A373]">
+                      <ShieldCheck className="h-6 w-6" />
+                    </div>
+                    <div>
+                      <h3 className="font-display text-2xl font-semibold text-[#1B263B] dark:text-[#F4F1EA]">
+                        {accessStatus === 'rejected'
+                          ? '入房请求未通过'
+                          : `房间 #${roomId} 已有同学在自习`}
+                      </h3>
+                      <p className="mt-1.5 text-xs leading-relaxed text-[#1B263B]/65 dark:text-[#F4F1EA]/65">
+                        {accessStatus === 'rejected'
+                          ? '房内成员暂未通过你的申请。你可以附上备注重新发送请求，或返回公共自习大厅。'
+                          : `当前房内有 ${roomOnlineCount} 人在线。为防止陌生人打扰，需向房内同学发送入房请求并获同意后方可查看聊天与加入。`}
+                      </p>
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={joinNote}
+                      onChange={(e) => setJoinNote(e.target.value)}
+                      placeholder="附上一句招呼（选填，如：我是302室友）"
+                      className="min-h-[42px] w-full rounded-xl border border-[#1B263B]/14 bg-[#F4F1EA]/65 px-3.5 text-xs text-[#1B263B] placeholder:text-[#1B263B]/40 focus:border-[#D4A373] focus:outline-none dark:border-[#F4F1EA]/15 dark:bg-[#0D1B2A]/65 dark:text-[#F4F1EA] dark:placeholder:text-[#F4F1EA]/40"
+                    />
+                    <div className="flex items-center justify-center gap-2.5">
+                      <button
+                        type="submit"
+                        disabled={requestingJoin}
+                        className="flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#D4A373] px-4 text-xs font-semibold text-[#0D1B2A] transition hover:bg-[#dfb285] disabled:opacity-50"
+                      >
+                        <UserPlus className="h-3.5 w-3.5" />
+                        {requestingJoin
+                          ? '发送中…'
+                          : accessStatus === 'rejected'
+                            ? '重新发送请求'
+                            : '发送入房请求'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChangeRoom('lobby')}
+                        className="flex min-h-[42px] items-center justify-center gap-1 rounded-xl border border-[#1B263B]/15 px-3.5 text-xs font-medium text-[#1B263B] transition hover:border-[#D4A373] dark:border-[#F4F1EA]/15 dark:text-[#F4F1EA]"
+                      >
+                        返回大厅
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            ) : (
+            <>
             {/* Message Bubbles Stream */}
             <div className="oasis-scroll flex-1 space-y-3 overflow-y-auto px-4 py-4 sm:px-5">
               {allMessages.length === 0 ? (
@@ -967,6 +1282,8 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
                 </button>
               </form>
             </div>
+            </>
+            )}
           </div>
         </div>
       ) : (

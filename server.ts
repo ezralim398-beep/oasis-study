@@ -53,10 +53,25 @@ interface NudgeEvent {
   createdAt: number;
 }
 
+interface JoinRequest {
+  id: string;
+  userId: string;
+  name: string;
+  major: string;
+  avatarColor: string;
+  message?: string;
+  createdAt: number;
+}
+
+type RoomAccessStatus = 'approved' | 'required' | 'pending' | 'rejected';
+
 interface RoomState {
   members: Record<string, MemberPresence>;
   messages: ChatMessage[];
   nudges: NudgeEvent[];
+  approvedIds: string[];
+  joinRequests: JoinRequest[];
+  rejectedUsers: Record<string, number>;
   version: number;
 }
 
@@ -84,9 +99,12 @@ interface StoreData {
 
 const MAX_MESSAGES_PER_ROOM = 200;
 const MAX_NUDGES_PER_ROOM = 40;
+const MAX_JOIN_REQUESTS = 30;
 const MAX_TREEHOLE_POSTS = 150;
 const ONLINE_WINDOW_MS = 22_000;
 const RECENT_WINDOW_MS = 10 * 60_000;
+const REQUEST_TTL_MS = 10 * 60_000;
+const REJECT_TTL_MS = 2 * 60_000;
 
 function sanitizeText(input: unknown, maxLen: number): string {
   if (typeof input !== 'string') return '';
@@ -136,7 +154,20 @@ function scheduleSave() {
 
 function getRoom(roomId: string): RoomState {
   if (!store.rooms[roomId]) {
-    store.rooms[roomId] = { members: {}, messages: [], nudges: [], version: 1 };
+    store.rooms[roomId] = {
+      members: {},
+      messages: [],
+      nudges: [],
+      approvedIds: [],
+      joinRequests: [],
+      rejectedUsers: {},
+      version: 1,
+    };
+  } else {
+    const r = store.rooms[roomId];
+    if (!Array.isArray(r.approvedIds)) r.approvedIds = Object.keys(r.members || {});
+    if (!Array.isArray(r.joinRequests)) r.joinRequests = [];
+    if (!r.rejectedUsers || typeof r.rejectedUsers !== 'object') r.rejectedUsers = {};
   }
   return store.rooms[roomId];
 }
@@ -151,6 +182,46 @@ function pruneRoom(room: RoomState, now: number) {
     room.messages = room.messages.slice(-MAX_MESSAGES_PER_ROOM);
   }
   room.nudges = room.nudges.filter((n) => now - n.createdAt < 60_000).slice(-MAX_NUDGES_PER_ROOM);
+  room.joinRequests = room.joinRequests
+    .filter((req) => now - req.createdAt < REQUEST_TTL_MS)
+    .slice(-MAX_JOIN_REQUESTS);
+  for (const [uid, ts] of Object.entries(room.rejectedUsers)) {
+    if (now - ts > REJECT_TTL_MS) {
+      delete room.rejectedUsers[uid];
+    }
+  }
+}
+
+function countOtherOnlineMembers(room: RoomState, now: number, excludeUserId?: string): number {
+  let count = 0;
+  for (const m of Object.values(room.members)) {
+    if (excludeUserId && m.userId === excludeUserId) continue;
+    if (now - m.lastSeen <= ONLINE_WINDOW_MS) count += 1;
+  }
+  return count;
+}
+
+function isUserApproved(roomId: string, room: RoomState, userId?: string): boolean {
+  if (roomId === 'lobby') return true;
+  if (!userId) return false;
+  return room.approvedIds.includes(userId);
+}
+
+function getAccessStatus(
+  roomId: string,
+  room: RoomState,
+  now: number,
+  viewerId?: string
+): RoomAccessStatus {
+  if (roomId === 'lobby') return 'approved';
+  if (!viewerId) return 'required';
+  if (room.approvedIds.includes(viewerId)) return 'approved';
+  if (countOtherOnlineMembers(room, now, viewerId) === 0) return 'approved';
+  if (room.joinRequests.some((r) => r.userId === viewerId)) return 'pending';
+  if (room.rejectedUsers[viewerId] && now - room.rejectedUsers[viewerId] <= REJECT_TTL_MS) {
+    return 'rejected';
+  }
+  return 'required';
 }
 
 function serializeRoomPayload(roomId: string, viewerId?: string) {
@@ -169,6 +240,23 @@ function serializeRoomPayload(roomId: string, viewerId?: string) {
       return b.lastSeen - a.lastSeen;
     });
 
+  const onlineCount = members.filter((m) => m.isOnline).length;
+  const accessStatus = getAccessStatus(roomId, room, now, viewerId);
+
+  if (accessStatus !== 'approved') {
+    return {
+      room: roomId,
+      serverTime: now,
+      version: room.version,
+      onlineCount,
+      accessStatus,
+      members: [],
+      messages: [],
+      nudges: [],
+      joinRequests: [],
+    };
+  }
+
   const nudgesForViewer = viewerId
     ? room.nudges.filter((n) => n.toId === viewerId && now - n.createdAt < 30_000)
     : [];
@@ -177,10 +265,12 @@ function serializeRoomPayload(roomId: string, viewerId?: string) {
     room: roomId,
     serverTime: now,
     version: room.version,
-    onlineCount: members.filter((m) => m.isOnline).length,
+    onlineCount,
+    accessStatus: 'approved' as RoomAccessStatus,
     members,
     messages: room.messages,
     nudges: nudgesForViewer,
+    joinRequests: roomId === 'lobby' ? [] : room.joinRequests,
   };
 }
 
@@ -263,10 +353,10 @@ async function startServer() {
       return;
     }
 
-    // Standard short-polling GET (auto-marks unread messages as read if viewerId present)
+    // Standard short-polling GET (auto-marks unread messages as read only for approved viewers)
     const room = getRoom(roomId);
     let readChanged = false;
-    if (userId) {
+    if (userId && isUserApproved(roomId, room, userId)) {
       for (const msg of room.messages) {
         if (msg.senderId !== userId && !msg.readBy.includes(userId)) {
           msg.readBy.push(userId);
@@ -298,6 +388,22 @@ async function startServer() {
         return;
       }
       const room = getRoom(roomId);
+      pruneRoom(room, now);
+
+      if (roomId !== 'lobby' && !room.approvedIds.includes(userId)) {
+        const othersOnline = countOtherOnlineMembers(room, now, userId);
+        if (othersOnline === 0) {
+          // Empty room: enter directly and reset stale approvals/requests
+          room.approvedIds = [userId];
+          room.joinRequests = [];
+          room.rejectedUsers = {};
+        } else {
+          // Occupied private room: require approval before joining presence
+          res.json(serializeRoomPayload(roomId, userId));
+          return;
+        }
+      }
+
       const prev = room.members[userId];
       const typing = Boolean(body.typing);
       const name = sanitizeText(body.name, 28) || prev?.name || '探索者';
@@ -325,6 +431,110 @@ async function startServer() {
       scheduleSave();
       broadcastRoom(roomId);
       res.json(serializeRoomPayload(roomId, userId));
+      return;
+    }
+
+    if (action === 'requestJoin') {
+      const roomId = sanitizeRoom(body.room);
+      const userId = sanitizeText(body.userId, 64);
+      if (!userId) {
+        res.status(400).json({ error: 'Missing userId' });
+        return;
+      }
+      const room = getRoom(roomId);
+      pruneRoom(room, now);
+      const name = sanitizeText(body.name, 28) || '探索者';
+      const major = sanitizeText(body.major, 36) || '';
+      const avatarColor = sanitizeText(body.avatarColor, 20) || '#D4A373';
+      const message = sanitizeText(body.message, 80);
+
+      if (roomId === 'lobby' || room.approvedIds.includes(userId) || countOtherOnlineMembers(room, now, userId) === 0) {
+        if (roomId !== 'lobby' && !room.approvedIds.includes(userId)) {
+          room.approvedIds = [userId];
+          room.joinRequests = [];
+          room.rejectedUsers = {};
+        }
+        room.members[userId] = {
+          userId,
+          name,
+          major,
+          avatarColor,
+          lastSeen: now,
+          typingUntil: 0,
+          focusStatus: '自习中',
+          focusRemainingSec: null,
+          focusActive: false,
+        };
+        room.version += 1;
+        scheduleSave();
+        broadcastRoom(roomId);
+        res.json({ ok: true, snapshot: serializeRoomPayload(roomId, userId) });
+        return;
+      }
+
+      delete room.rejectedUsers[userId];
+      room.joinRequests = room.joinRequests.filter((r) => r.userId !== userId);
+      room.joinRequests.push({
+        id: `jr_${now}_${Math.random().toString(36).slice(2, 7)}`,
+        userId,
+        name,
+        major,
+        avatarColor,
+        message: message || undefined,
+        createdAt: now,
+      });
+      pruneRoom(room, now);
+      room.version += 1;
+      scheduleSave();
+      broadcastRoom(roomId);
+      res.json({ ok: true, snapshot: serializeRoomPayload(roomId, userId) });
+      return;
+    }
+
+    if (action === 'cancelJoinRequest') {
+      const roomId = sanitizeRoom(body.room);
+      const userId = sanitizeText(body.userId, 64);
+      const room = getRoom(roomId);
+      if (userId) {
+        const before = room.joinRequests.length;
+        room.joinRequests = room.joinRequests.filter((r) => r.userId !== userId);
+        if (room.joinRequests.length !== before) {
+          room.version += 1;
+          scheduleSave();
+          broadcastRoom(roomId);
+        }
+      }
+      res.json({ ok: true });
+      return;
+    }
+
+    if (action === 'respondJoinRequest') {
+      const roomId = sanitizeRoom(body.room);
+      const responderId = sanitizeText(body.responderId, 64);
+      const targetUserId = sanitizeText(body.targetUserId, 64);
+      const decision = body.decision === 'approve' ? 'approve' : body.decision === 'reject' ? 'reject' : '';
+      if (!responderId || !targetUserId || !decision) {
+        res.status(400).json({ error: 'Invalid response payload' });
+        return;
+      }
+      const room = getRoom(roomId);
+      if (!isUserApproved(roomId, room, responderId)) {
+        res.status(403).json({ error: 'Not authorized to approve requests' });
+        return;
+      }
+      room.joinRequests = room.joinRequests.filter((r) => r.userId !== targetUserId);
+      if (decision === 'approve') {
+        if (!room.approvedIds.includes(targetUserId)) {
+          room.approvedIds.push(targetUserId);
+        }
+        delete room.rejectedUsers[targetUserId];
+      } else {
+        room.rejectedUsers[targetUserId] = now;
+      }
+      room.version += 1;
+      scheduleSave();
+      broadcastRoom(roomId);
+      res.json({ ok: true, snapshot: serializeRoomPayload(roomId, responderId) });
       return;
     }
 
@@ -357,6 +567,10 @@ async function startServer() {
       }
 
       const room = getRoom(roomId);
+      if (!isUserApproved(roomId, room, senderId)) {
+        res.status(403).json({ error: 'Room approval required' });
+        return;
+      }
 
       // Idempotency guard against duplicate retries
       if (clientId) {
@@ -413,6 +627,10 @@ async function startServer() {
         return;
       }
       const room = getRoom(roomId);
+      if (!isUserApproved(roomId, room, userId)) {
+        res.status(403).json({ error: 'Room approval required' });
+        return;
+      }
       let changed = false;
       for (const msg of room.messages) {
         if (msg.senderId !== userId && !msg.readBy.includes(userId)) {
@@ -440,6 +658,10 @@ async function startServer() {
         return;
       }
       const room = getRoom(roomId);
+      if (!isUserApproved(roomId, room, userId)) {
+        res.status(403).json({ error: 'Room approval required' });
+        return;
+      }
       const msg = room.messages.find((m) => m.id === messageId);
       if (!msg) {
         res.status(404).json({ error: 'Message not found' });
@@ -470,6 +692,10 @@ async function startServer() {
         return;
       }
       const room = getRoom(roomId);
+      if (!isUserApproved(roomId, room, fromId)) {
+        res.status(403).json({ error: 'Room approval required' });
+        return;
+      }
       const event: NudgeEvent = {
         id: `nudge_${now}_${Math.random().toString(36).slice(2, 7)}`,
         room: roomId,

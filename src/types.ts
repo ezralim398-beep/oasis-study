@@ -149,14 +149,28 @@ export interface NudgeEvent {
   createdAt: number;
 }
 
+export type RoomAccessStatus = 'approved' | 'required' | 'pending' | 'rejected';
+
+export interface JoinRequest {
+  id: string;
+  userId: string;
+  name: string;
+  major: string;
+  avatarColor: string;
+  message?: string;
+  createdAt: number;
+}
+
 export interface RoomSnapshot {
   room: string;
   serverTime: number;
   version: number;
   onlineCount: number;
+  accessStatus: RoomAccessStatus;
   members: MemberPresence[];
   messages: ChatMessage[];
   nudges: NudgeEvent[];
+  joinRequests: JoinRequest[];
 }
 
 export interface TreeholeReply {

@@ -398,9 +398,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Clean 3-Zone Top Navigation Bar */}
-      <header className="sticky top-0 z-30 h-14 border-b border-[#1B263B]/10 bg-[#F4F1EA]/90 backdrop-blur-md dark:border-[#F4F1EA]/10 dark:bg-[#0D1B2A]/90">
-        <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-4 px-4 sm:gap-8 sm:px-6 lg:px-8">
+      {/* Clean Sticky Top Navigation Bar (Desktop single row + Mobile top tab strip) */}
+      <header className="sticky top-0 z-30 border-b border-[#1B263B]/10 bg-[#F4F1EA]/95 backdrop-blur-md dark:border-[#F4F1EA]/10 dark:bg-[#0D1B2A]/95">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-4 px-4 sm:gap-8 sm:px-6 lg:px-8">
           {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
@@ -462,10 +462,37 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {/* Mobile Top Navigation Strip (kept at the top just like desktop) */}
+        <nav
+          aria-label={t.nav.mobileAria}
+          className="oasis-scroll flex items-center justify-between overflow-x-auto border-t border-[#1B263B]/6 px-2 sm:px-4 md:hidden dark:border-[#F4F1EA]/8"
+        >
+          {NAV_ITEMS.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`relative flex h-10 min-w-fit flex-1 items-center justify-center px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'text-[#1B263B] dark:text-[#F4F1EA]'
+                    : 'text-[#1B263B]/55 hover:text-[#1B263B] dark:text-[#F4F1EA]/55 dark:hover:text-[#F4F1EA]'
+                }`}
+              >
+                {t.nav[item.id]}
+                {active && (
+                  <span className="absolute inset-x-2 bottom-0 h-[2px] bg-[#D4A373]" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
       </header>
 
       {/* Main Content Canvas */}
-      <main className="mx-auto max-w-7xl px-4 pt-6 pb-24 sm:px-6 lg:px-8 md:pb-12">
+      <main className="mx-auto max-w-7xl px-4 pt-6 pb-12 sm:px-6 lg:px-8">
         {activeTab === 'focus' && (
           <FocusModule
             locale={locale}
@@ -512,38 +539,10 @@ export default function App() {
         )}
       </main>
 
-      {/* Quiet Desktop Footer */}
-      <footer className="hidden border-t border-[#1B263B]/8 py-6 text-center text-xs text-[#1B263B]/45 dark:border-[#F4F1EA]/8 dark:text-[#F4F1EA]/45 md:block">
+      {/* Quiet Footer */}
+      <footer className="border-t border-[#1B263B]/8 py-6 text-center text-xs text-[#1B263B]/45 dark:border-[#F4F1EA]/8 dark:text-[#F4F1EA]/45">
         {t.header.footer}
       </footer>
-
-      {/* Mobile Fixed Bottom Thumb-Zone Navigation Bar (compact height <= 15% cap with header) */}
-      <nav
-        aria-label={t.nav.mobileAria}
-        className="fixed inset-x-0 bottom-0 z-40 border-t border-[#1B263B]/10 bg-[#F4F1EA]/95 backdrop-blur-md pb-safe dark:border-[#F4F1EA]/10 dark:bg-[#0D1B2A]/95 md:hidden"
-      >
-        <div className="grid h-14 grid-cols-5 items-center">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActiveTab(item.id)}
-                className={`flex h-full flex-col items-center justify-center gap-0.5 transition-colors ${
-                  active
-                    ? 'text-[#1B263B] dark:text-[#D4A373]'
-                    : 'text-[#1B263B]/45 dark:text-[#F4F1EA]/45'
-                }`}
-              >
-                <Icon className="h-[19px] w-[19px]" />
-                <span className="text-[10px] font-medium whitespace-nowrap">{t.nav[item.id]}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
 
       {/* Settings Modal (Language & Theme) */}
       <SettingsModal
@@ -557,7 +556,7 @@ export default function App() {
 
       {/* Non-intrusive Offline Mode Indicator */}
       {!isOnline && (
-        <div className="fixed bottom-18 left-4 z-50 flex items-center gap-2 rounded-xl bg-[#1B263B] px-3.5 py-2 text-xs font-medium text-[#F4F1EA] shadow-lg md:bottom-4">
+        <div className="fixed bottom-4 left-4 z-50 flex items-center gap-2 rounded-xl bg-[#1B263B] px-3.5 py-2 text-xs font-medium text-[#F4F1EA] shadow-lg">
           <WifiOff className="h-3.5 w-3.5 text-[#D4A373]" />
           {t.header.offline}
         </div>
