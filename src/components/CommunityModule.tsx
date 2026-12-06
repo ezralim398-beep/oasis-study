@@ -17,6 +17,9 @@ import {
   ShieldCheck,
   UserPlus,
   ArrowLeft,
+  Bell,
+  BellOff,
+  BellRing,
 } from 'lucide-react';
 import { comfortVerses } from '../data/wisdomCards';
 import type {
@@ -30,6 +33,15 @@ import type {
   UserProfile,
 } from '../types';
 import { audioEngine } from '../utils/audioEngine';
+import {
+  getNotificationPermission,
+  isIosSafariNotStandalone,
+  loadNotificationsEnabled,
+  requestNotificationPermission,
+  saveNotificationsEnabled,
+  showStudyNotification,
+  type NotifyPermissionState,
+} from '../utils/notifications';
 
 interface CommunityModuleProps {
   profile: UserProfile;
@@ -101,6 +113,13 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
   const [requestingJoin, setRequestingJoin] = useState(false);
   const [respondingUserId, setRespondingUserId] = useState<string | null>(null);
 
+  // Mobile / desktop system notification preference
+  const [notifyPermission, setNotifyPermission] = useState<NotifyPermissionState>(() =>
+    getNotificationPermission()
+  );
+  const [notifyEnabled, setNotifyEnabled] = useState<boolean>(() => loadNotificationsEnabled());
+  const [notifyTip, setNotifyTip] = useState<string | null>(null);
+
   // Composer state
   const [draftText, setDraftText] = useState('');
   const [replyTarget, setReplyTarget] = useState<ReplyPreview | null>(null);
@@ -124,9 +143,71 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
   const seenNudgeIdsRef = useRef<Set<string>>(new Set());
   const seenRequestIdsRef = useRef<Set<string>>(new Set());
   const prevAccessStatusRef = useRef<RoomAccessStatus>(roomId === 'lobby' ? 'approved' : 'required');
+  const subTabRef = useRef<'chat' | 'treehole'>(subTab);
   const initialLoadedRef = useRef<boolean>(false);
   const lastTypingSentRef = useRef<number>(0);
   const typingStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    subTabRef.current = subTab;
+  }, [subTab]);
+
+  const showNotifyHint = useCallback((msg: string) => {
+    setNotifyTip(msg);
+    setTimeout(() => setNotifyTip(null), 4200);
+  }, []);
+
+  const handleToggleNotifications = async () => {
+    if (notifyEnabled && notifyPermission === 'granted') {
+      saveNotificationsEnabled(false);
+      setNotifyEnabled(false);
+      showNotifyHint('已暂停手机消息通知');
+      return;
+    }
+
+    if (notifyPermission === 'unsupported') {
+      if (isIosSafariNotStandalone()) {
+        showNotifyHint('iPhone 请先点击 Safari「分享 → 添加到主屏幕」，从桌面打开即可开启通知');
+      } else {
+        showNotifyHint('当前浏览器不支持系统通知，请使用 Chrome / Edge / Safari 16.4+');
+      }
+      return;
+    }
+
+    if (notifyPermission === 'denied') {
+      showNotifyHint('通知权限已被浏览器拦截，请在系统或浏览器网站设置中允许通知');
+      return;
+    }
+
+    if (notifyPermission === 'granted') {
+      saveNotificationsEnabled(true);
+      setNotifyEnabled(true);
+      showNotifyHint('已开启手机消息通知');
+      void showStudyNotification({
+        title: 'Oasis & Stone 通知已开启',
+        body: '切到后台或锁屏时，收到新消息、点灯与入房请求将及时提醒你。',
+        tag: 'oasis-notify-test',
+        roomId,
+      });
+      return;
+    }
+
+    const result = await requestNotificationPermission();
+    setNotifyPermission(result);
+    if (result === 'granted') {
+      setNotifyEnabled(true);
+      showNotifyHint('手机消息通知已开启');
+      void showStudyNotification({
+        title: 'Oasis & Stone 通知已开启',
+        body: '切到后台时，收到新消息、点灯与入房请求将及时提醒你。',
+        tag: 'oasis-notify-test',
+        roomId,
+      });
+    } else if (result === 'denied') {
+      setNotifyEnabled(false);
+      showNotifyHint('你已拒绝通知权限，如需开启请在浏览器设置中放行');
+    }
+  };
 
   const sendHeartbeat = useCallback(
     async (typing = false) => {
@@ -181,26 +262,43 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
       if (prevStatus === 'pending' && nextStatus === 'approved') {
         audioEngine.playNudgeChime();
         sendHeartbeat(false);
+        void showStudyNotification({
+          title: `已获准进入房间 #${roomId}`,
+          body: '房内同学已同意你的入房请求，点击回到自习室。',
+          tag: `oasis-approved-${roomId}`,
+          roomId,
+          onlyWhenHidden: subTabRef.current === 'chat',
+        });
       }
 
       setMembers(snap.members || []);
       const incomingReqs = snap.joinRequests || [];
       setJoinRequests(incomingReqs);
 
-      let hasNewRequest = false;
+      const newRequests: JoinRequest[] = [];
       for (const req of incomingReqs) {
         if (!seenRequestIdsRef.current.has(req.id)) {
           seenRequestIdsRef.current.add(req.id);
           if (initialLoadedRef.current && req.userId !== profile.userId) {
-            hasNewRequest = true;
+            newRequests.push(req);
           }
         }
       }
-      if (hasNewRequest) {
+      if (newRequests.length > 0) {
         audioEngine.playMessagePop();
         if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
           navigator.vibrate?.([40, 30, 40]);
         }
+        const latestReq = newRequests[newRequests.length - 1];
+        void showStudyNotification({
+          title: `房间 #${roomId} · 新入房请求`,
+          body: latestReq.message
+            ? `${latestReq.name}：${latestReq.message}`
+            : `${latestReq.name} 申请加入私密自习房`,
+          tag: `oasis-req-${roomId}`,
+          roomId,
+          onlyWhenHidden: subTabRef.current === 'chat',
+        });
       }
 
       const incoming = snap.messages || [];
@@ -211,12 +309,12 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
       setPendingMessages((prev) => prev.filter((pm) => !pm.clientId || !confirmedClientIds.has(pm.clientId)));
 
       // Notify on genuinely new messages from other real users
-      let hasNewFromOther = false;
+      const newFromOthers: ChatMessage[] = [];
       for (const m of incoming) {
         if (!seenMsgIdsRef.current.has(m.id)) {
           seenMsgIdsRef.current.add(m.id);
           if (initialLoadedRef.current && m.senderId !== profile.userId) {
-            hasNewFromOther = true;
+            newFromOthers.push(m);
           }
         }
       }
@@ -233,11 +331,23 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
         }).catch(() => undefined);
       }
 
-      if (hasNewFromOther) {
+      if (newFromOthers.length > 0) {
         audioEngine.playMessagePop();
         if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
           navigator.vibrate?.(35);
         }
+        const latestMsg = newFromOthers[newFromOthers.length - 1];
+        const roomLabel = roomId === 'lobby' ? '公共自习大厅' : `房间 #${roomId}`;
+        void showStudyNotification({
+          title: `${latestMsg.senderName} · ${roomLabel}`,
+          body:
+            newFromOthers.length > 1
+              ? `[${newFromOthers.length}条新消息] ${latestMsg.text}`
+              : latestMsg.text,
+          tag: `oasis-msg-${roomId}`,
+          roomId,
+          onlyWhenHidden: subTabRef.current === 'chat',
+        });
       }
 
       // Incoming targeted nudges ("点灯提醒")
@@ -246,6 +356,13 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
           seenNudgeIdsRef.current.add(n.id);
           if (n.fromId !== profile.userId) {
             onIncomingNudge(n.fromName);
+            void showStudyNotification({
+              title: '自习点灯提醒',
+              body: `${n.fromName} 为你点亮了一盏自习灯，一起专注吧！`,
+              tag: `oasis-nudge-${roomId}`,
+              roomId,
+              onlyWhenHidden: subTabRef.current === 'chat',
+            });
           }
         }
       }
@@ -874,7 +991,41 @@ export const CommunityModule: React.FC<CommunityModuleProps> = ({
                     )}
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={handleToggleNotifications}
+                  title={notifyEnabled ? '点击暂停消息通知' : '开启手机 / 桌面消息通知'}
+                  className={`flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition whitespace-nowrap ${
+                    notifyEnabled && notifyPermission === 'granted'
+                      ? 'border-[#606C38]/35 bg-[#606C38]/12 text-[#606C38] hover:bg-[#606C38]/20 dark:border-[#B4C67E]/35 dark:bg-[#606C38]/25 dark:text-[#CFE09B]'
+                      : 'border-[#1B263B]/14 bg-[#F4F1EA]/70 text-[#1B263B]/75 hover:border-[#D4A373] hover:text-[#1B263B] dark:border-[#F4F1EA]/15 dark:bg-[#0D1B2A]/60 dark:text-[#F4F1EA]/80'
+                  }`}
+                >
+                  {notifyEnabled && notifyPermission === 'granted' ? (
+                    <>
+                      <BellRing className="h-3.5 w-3.5" />
+                      <span>通知已开</span>
+                    </>
+                  ) : notifyPermission === 'denied' ? (
+                    <>
+                      <BellOff className="h-3.5 w-3.5 opacity-70" />
+                      <span>已拦截</span>
+                    </>
+                  ) : (
+                    <>
+                      <Bell className="h-3.5 w-3.5 text-[#D4A373]" />
+                      <span>开启通知</span>
+                    </>
+                  )}
+                </button>
               </div>
+
+              {notifyTip && (
+                <p className="mt-2 rounded-lg bg-[#D4A373]/14 px-3 py-1.5 text-[11px] text-[#8B5E34] dark:text-[#E8C8A0]">
+                  {notifyTip}
+                </p>
+              )}
 
               {/* Horizontal Online Teammate Strip with Presence Dots & Nudge */}
               {members.length > 0 && (

@@ -10,9 +10,53 @@ interface WisdomModuleProps {
   onDecision: (delta: { principle: number; empathy: number; wisdom: number }) => { bonusAwarded: boolean };
 }
 
+const STORAGE_SEEN_CARDS_KEY = 'oasis_stone_seen_wisdom_v1';
+
+function shuffleIndices(indices: number[]): number[] {
+  const arr = [...indices];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function loadSeenCardIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(STORAGE_SEEN_CARDS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSeenCardIds(ids: string[]): void {
+  try {
+    localStorage.setItem(STORAGE_SEEN_CARDS_KEY, JSON.stringify(ids));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function buildInitialDeckOrder(seenIds: string[]): number[] {
+  const seenSet = new Set(seenIds);
+  const unseen: number[] = [];
+  const seen: number[] = [];
+  wisdomCards.forEach((c, idx) => {
+    if (seenSet.has(c.id)) seen.push(idx);
+    else unseen.push(idx);
+  });
+  return [...shuffleIndices(unseen), ...shuffleIndices(seen)];
+}
+
 export const WisdomModule: React.FC<WisdomModuleProps> = ({ locale, progress, onDecision }) => {
   const t = UI_DICT[locale].wisdom;
-  const [deckIndex, setDeckIndex] = useState(0);
+  const [seenIds, setSeenIds] = useState<string[]>(loadSeenCardIds);
+  const [deckOrder, setDeckOrder] = useState<number[]>(() => buildInitialDeckOrder(loadSeenCardIds()));
+  const [deckPos, setDeckPos] = useState(0);
   const [dragX, setDragX] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [flyDir, setFlyDir] = useState<'left' | 'right' | null>(null);
@@ -24,7 +68,10 @@ export const WisdomModule: React.FC<WisdomModuleProps> = ({ locale, progress, on
   } | null>(null);
 
   const startXRef = useRef<number | null>(null);
-  const activeCard = useMemo(() => wisdomCards[deckIndex % wisdomCards.length], [deckIndex]);
+  const activeCard = useMemo(
+    () => wisdomCards[deckOrder[deckPos % deckOrder.length] ?? 0] || wisdomCards[0],
+    [deckOrder, deckPos]
+  );
 
   const cycleProgress = progress.wisdomCount % 5;
 
@@ -36,6 +83,12 @@ export const WisdomModule: React.FC<WisdomModuleProps> = ({ locale, progress, on
 
     setTimeout(() => {
       const { bonusAwarded } = onDecision(chosen.delta);
+      setSeenIds((prev) => {
+        if (prev.includes(activeCard.id)) return prev;
+        const next = prev.length + 1 >= wisdomCards.length ? [activeCard.id] : [...prev, activeCard.id];
+        saveSeenCardIds(next);
+        return next;
+      });
       setReview({
         cardTitle: activeCard.title,
         chosen,
@@ -47,9 +100,19 @@ export const WisdomModule: React.FC<WisdomModuleProps> = ({ locale, progress, on
     }, 220);
   };
 
+  const advanceCard = () => {
+    setDeckPos((pos) => {
+      if (pos + 1 >= deckOrder.length) {
+        setDeckOrder(buildInitialDeckOrder(seenIds));
+        return 0;
+      }
+      return pos + 1;
+    });
+  };
+
   const handleNextCard = () => {
     setReview(null);
-    setDeckIndex((i) => (i + 1) % wisdomCards.length);
+    advanceCard();
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -176,7 +239,7 @@ export const WisdomModule: React.FC<WisdomModuleProps> = ({ locale, progress, on
                   <div className="flex items-center justify-between text-xs text-[#1B263B]/55 dark:text-[#F4F1EA]/55">
                     <span>{activeCard.category}</span>
                     <span className="font-mono-tab">
-                      {String((deckIndex % wisdomCards.length) + 1).padStart(2, '0')} / {wisdomCards.length}
+                      {String(seenIds.length).padStart(3, '0')} / {wisdomCards.length}
                     </span>
                   </div>
 
@@ -219,7 +282,7 @@ export const WisdomModule: React.FC<WisdomModuleProps> = ({ locale, progress, on
             <div className="flex justify-center">
               <button
                 type="button"
-                onClick={() => setDeckIndex((i) => (i + 1) % wisdomCards.length)}
+                onClick={advanceCard}
                 className="flex items-center gap-1.5 text-xs text-[#1B263B]/50 hover:text-[#1B263B] dark:text-[#F4F1EA]/50 dark:hover:text-[#F4F1EA]"
               >
                 <RotateCcw className="h-3.5 w-3.5" />

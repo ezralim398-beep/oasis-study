@@ -1,6 +1,11 @@
 import type { ComfortVerse, DailyQuote, WisdomCard } from '../types';
+import { DECISION_DECK_1, type RawDecisionTuple } from './decisions/deck1';
+import { DECISION_DECK_2 } from './decisions/deck2';
+import { DECISION_DECK_3 } from './decisions/deck3';
+import { DECISION_DECK_4 } from './decisions/deck4';
+import { DECISION_DECK_5 } from './decisions/deck5';
 
-export const wisdomCards: WisdomCard[] = [
+const BASE_WISDOM_CARDS: WisdomCard[] = [
   {
     id: 'w1',
     category: '学术诚信',
@@ -401,6 +406,80 @@ export const wisdomCards: WisdomCard[] = [
       verseRef: '诗篇 4:8',
     },
   },
+];
+
+function tupleToWisdomCard(tuple: RawDecisionTuple, idx: number): WisdomCard {
+  const [
+    category,
+    title,
+    scenario,
+    aLabel,
+    aHint,
+    aDelta,
+    aOutcome,
+    aPsy,
+    aVerse,
+    aRef,
+    bLabel,
+    bHint,
+    bDelta,
+    bOutcome,
+    bPsy,
+    bVerse,
+    bRef,
+  ] = tuple;
+
+  const optA = {
+    label: aLabel,
+    shortHint: aHint,
+    delta: {
+      principle: aDelta[0] * 3,
+      empathy: aDelta[1] * 3,
+      wisdom: aDelta[2] * 3,
+    },
+    outcome: aOutcome,
+    psychologyNote: aPsy,
+    verse: aVerse,
+    verseRef: aRef,
+  };
+
+  const optB = {
+    label: bLabel,
+    shortHint: bHint,
+    delta: {
+      principle: bDelta[0] * 3,
+      empathy: bDelta[1] * 3,
+      wisdom: bDelta[2] * 3,
+    },
+    outcome: bOutcome,
+    psychologyNote: bPsy,
+    verse: bVerse,
+    verseRef: bRef,
+  };
+
+  // Alternate left/right placement deterministically so wiser choices are evenly distributed
+  const swapSides = idx % 2 === 0;
+  return {
+    id: `w${BASE_WISDOM_CARDS.length + idx + 1}`,
+    category,
+    title,
+    scenario,
+    left: swapSides ? optB : optA,
+    right: swapSides ? optA : optB,
+  };
+}
+
+const EXPANDED_TUPLES: RawDecisionTuple[] = [
+  ...DECISION_DECK_1,
+  ...DECISION_DECK_2,
+  ...DECISION_DECK_3,
+  ...DECISION_DECK_4,
+  ...DECISION_DECK_5,
+];
+
+export const wisdomCards: WisdomCard[] = [
+  ...BASE_WISDOM_CARDS,
+  ...EXPANDED_TUPLES.map(tupleToWisdomCard),
 ];
 
 export const comfortVerses: ComfortVerse[] = [
