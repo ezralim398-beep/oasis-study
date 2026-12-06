@@ -1,0 +1,6 @@
+{
+  "name": "Oasis & Stone 绿洲与磐石",
+  "description": "专为大学生打造的专注自习、12大历史地图探索、智慧抉择与实时联机自习社群 PWA 应用。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
